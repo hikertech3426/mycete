@@ -319,6 +319,42 @@ function showDangerAlert(kind, list) {
   }).catch(() => {});   // without the files, the emoji character stays as a still fallback
 }
 
+
+// ---------------------------------------------------------------- intro video
+const Intro = {
+  mode() { try { return localStorage.getItem('mycete-intro') || 'daily'; } catch { return 'daily'; } },
+  setMode(m) { try { localStorage.setItem('mycete-intro', m); } catch {} },
+  shouldPlay() {
+    const m = this.mode();
+    if (m === 'off') return false;
+    if (m === 'always') return true;
+    const today = new Date().toLocaleDateString();
+    try { if (localStorage.getItem('mycete-intro-last') === today) return false; localStorage.setItem('mycete-intro-last', today); } catch {}
+    return true;
+  },
+  play(force) {
+    if (!force && !this.shouldPlay()) return;
+    const el = $('#intro'), v = $('#introVideo'), logo = el.querySelector('.intro-logo');
+    let done = false;
+    const finish = () => {
+      if (done) return; done = true;
+      el.classList.add('out');
+      setTimeout(() => { el.hidden = true; el.classList.remove('out'); logo.classList.remove('show'); v.removeAttribute('src'); v.load(); }, 480);
+    };
+    logo.classList.remove('show');
+    el.hidden = false;
+    el.onclick = finish;
+    v.onended = finish;
+    v.onerror = finish;
+    v.ontimeupdate = () => { if (v.currentTime > 3.9) logo.classList.add('show'); };
+    v.src = 'intro/intro.mp4';
+    v.currentTime = 0;
+    const p = v.play();
+    if (p && p.catch) p.catch(finish);          // e.g. iPhone Low Power Mode blocks autoplay: just skip the intro
+    setTimeout(finish, 9000);                   // never let the intro get stuck
+  },
+};
+
 // ---------------------------------------------------------------- routing
 const routes = [
   [/^#\/identify$/, renderIdentify, 'identify'],
@@ -668,6 +704,12 @@ async function renderAbout() {
         <input type="checkbox" class="toggle" id="soundToggle" ${Sound.enabled() ? 'checked' : ''} aria-label="Warning sounds"></div>
       <div class="row" style="margin-top:12px"><button class="btn ghost small" id="pvDeadly">☠ Preview deadly</button><button class="btn ghost small" id="pvPoison">🤢 Preview poisonous</button></div>
     </div>
+    <h3>Intro video</h3>
+    <div class="card">
+      <div class="chips">${[['always', 'Every time'], ['daily', 'First open each day'], ['off', 'Off']].map(([k, l]) =>
+        `<button class="chip${Intro.mode() === k ? ' on' : ''}" data-intro="${k}">${l}</button>`).join('')}</div>
+      <button class="btn ghost small" id="pvIntro" style="margin-top:12px">▶ Play intro now</button>
+    </div>
     <h3>Look &amp; feel</h3>
     <div class="skins">${SKINS.map(([k, l]) => `<button class="skin${currentSkin() === k ? ' on' : ''}" data-skin="${k}"><div class="sw"></div><span>${l}</span></button>`).join('')}</div>
     <h3>Safety</h3>
@@ -676,8 +718,10 @@ async function renderAbout() {
     <h3>Install on your home screen</h3>
     <p class="small"><strong>iPhone:</strong> open MYcete in Safari → Share button → <em>Add to Home Screen</em>.<br><strong>Android:</strong> open in Chrome → ⋮ menu → <em>Add to Home screen</em> or <em>Install app</em>.</p>
     <h3>Credits</h3>
-    <p class="small muted">Species records and training photos from iNaturalist contributors (openly licensed photos only). Descriptions from Wikipedia, CC BY-SA. Orbitron font under the SIL Open Font License. Animated emoji: Google Noto Animated Emoji, CC BY 4.0. Animation player: lottie-web (MIT). Built with Claude for private use.</p>`;
+    <p class="small muted">Species records and training photos from iNaturalist contributors (openly licensed photos only). Descriptions from Wikipedia, CC BY-SA. Orbitron font under the SIL Open Font License. Animated emoji: Google Noto Animated Emoji, CC BY 4.0. Animation player: lottie-web (MIT). Intro footage from Pexels (Pexels License). Built with Claude for private use.</p>`;
   view().querySelectorAll('.skin').forEach((b) => b.onclick = () => { setSkin(b.dataset.skin); router.keepScroll = true; renderAbout(); });
+  view().querySelectorAll('[data-intro]').forEach((b) => b.onclick = () => { Intro.setMode(b.dataset.intro); router.keepScroll = true; renderAbout(); });
+  $('#pvIntro').onclick = () => Intro.play(true);
   $('#soundToggle').onchange = (e) => { Sound.setEnabled(e.target.checked); if (e.target.checked) { Sound.unlock(); toast('Warning sounds on'); } else toast('Warning sounds off'); };
   const sample = (saf) => S.species.filter((x) => x.saf === saf).slice(0, 2);
   $('#pvDeadly').onclick = () => { Sound.unlock(); showDangerAlert('deadly', sample('deadly')); };
@@ -715,6 +759,7 @@ async function boot() {
   addEventListener('online', showNet); addEventListener('offline', showNet); showNet();
 
   applySkinBar();
+  Intro.play();
   view().innerHTML = `<div class="spinner"></div>`;
   const data = await (await fetch('data/species.json')).json();
   S.species = data.species.sort((a, b) => b.n - a.n);
