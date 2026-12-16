@@ -1,5 +1,5 @@
 /* MYcete service worker: keeps the whole app on the phone so it works with no signal. */
-const VERSION = 'mycete-v5';
+const VERSION = 'mycete-v6';
 const CORE = [
   './', 'index.html', 'styles.css', 'skins.css', 'fonts/orbitron-800.woff2', 'app.js', 'manifest.webmanifest', 'data/species.json',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
