@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>MYcete</title>
+<meta name="description" content="Offline field guide and photo identifier for Oregon fungi, lichens, mosses and slime molds">
+<meta name="theme-color" content="#1c3828">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="MYcete">
+<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="skins.css">
+<script>
+  // apply the saved theme before anything draws, so there's no flash
+  try { var sk = localStorage.getItem('mycete-skin'); if (sk && sk !== 'forest') document.documentElement.dataset.skin = sk; } catch (e) {}
+</script>
+</head>
+<body>
+<header class="topbar">
+  <button class="back" id="backBtn" aria-label="Back" hidden>‹</button>
+  <h1 class="brand"><span class="my">MY</span>cete</h1>
+  <span class="offline-dot" id="offlineDot" title="Works offline" hidden>offline</span>
+</header>
+
+<main id="view" tabindex="-1"></main>
+
+<nav class="tabbar" aria-label="Main">
+  <a href="#/identify" data-tab="identify"><span class="ti">📷</span><span>Identify</span></a>
+  <a href="#/log" data-tab="log"><span class="ti">📓</span><span>Field log</span></a>
+  <a href="#/browse" data-tab="browse"><span class="ti">🔎</span><span>Species</span></a>
+  <a href="#/about" data-tab="about"><span class="ti">ⓘ</span><span>About</span></a>
+</nav>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<input type="file" id="cameraInput" accept="image/*" capture="environment" hidden>
+<input type="file" id="galleryInput" accept="image/*" hidden>
+<input type="file" id="importInput" accept=".json,application/json" hidden>
+<script src="app.js"></script>
+</body>
+</html>
