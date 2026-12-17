@@ -5,7 +5,7 @@
 const S = {
   species: [], byId: new Map(), genusDesc: {},
   model: { status: 'unknown', session: null, labels: null, info: null },   // status: unknown|absent|ready|loading|error
-  current: null,       // the identification in progress: {photoBlob, photoUrl, probs: Map<id,p>|null, filters, coords, when}
+  current: null,       // the identification in progress: {photos: [{blob, url, probs}], probs: combined Map<id,p>|null, filters, coords, when}
 };
 
 const SAFETY = {
@@ -198,6 +198,47 @@ function genusSummary(ranked) {
   return [...g.entries()].sort((a, b) => b[1] - a[1]);
 }
 
+
+// ---------------------------------------------------------------- reference photos (one per species, stored offline)
+// Photos come from iNaturalist under Creative Commons licences; each species page credits its photographer.
+// They're packed into a few bundle files; each picture is a slice of one bundle.
+const RefPhotos = {
+  index: null, loading: null, packs: new Map(), urls: new Map(),
+  load() {
+    if (this.index) return Promise.resolve(this.index);
+    return this.loading || (this.loading = fetch('refphotos/index.json').then((r) => { if (!r.ok) throw 0; return r.json(); })
+      .then((j) => (this.index = j)).catch(() => (this.index = { packs: [], items: {} })));
+  },
+  has(id) { return !!this.index?.items[id]; },
+  credit(id) { const it = this.index?.items[id]; return it ? { who: it[3], lic: it[4] } : null; },
+  pack(n) {
+    if (!this.packs.has(n)) this.packs.set(n, fetch(`refphotos/${this.index.packs[n]}`).then((r) => { if (!r.ok) throw 0; return r.blob(); })
+      .catch((e) => { this.packs.delete(n); throw e; }));
+    return this.packs.get(n);
+  },
+  async url(id) {
+    await this.load();
+    const it = this.index.items[id]; if (!it) return null;
+    if (this.urls.has(id)) return this.urls.get(id);
+    const blob = await this.pack(it[0]);
+    const u = URL.createObjectURL(blob.slice(it[1], it[1] + it[2], 'image/webp'));
+    this.urls.set(id, u); return u;
+  },
+  // Fill every <img data-ref="id"> inside el once its photo is ready.
+  fill(el) {
+    el.querySelectorAll('img[data-ref]:not([src])').forEach((img) => {
+      this.url(Number(img.dataset.ref)).then((u) => { if (u) { img.src = u; img.classList.add('ready'); } else img.parentElement.classList.add('nophoto'); })
+        .catch(() => img.parentElement.classList.add('nophoto'));
+    });
+  },
+  // On Wi-Fi/with signal, quietly fetch every bundle once so they're on the phone for the trail.
+  async prefetchAll() {
+    await this.load();
+    for (let n = 0; n < this.index.packs.length; n++) { try { await this.pack(n); } catch {} }
+  },
+};
+function refThumb(id, cls = 'ref-thumb') { return `<span class="${cls}"><img data-ref="${id}" alt="" loading="lazy"></span>`; }
+const LIC_LABEL = { 'cc0': 'CC0', 'cc-by': 'CC BY', 'cc-by-nc': 'CC BY-NC', 'cc-by-sa': 'CC BY-SA', 'cc-by-nd': 'CC BY-ND', 'cc-by-nc-sa': 'CC BY-NC-SA', 'cc-by-nc-nd': 'CC BY-NC-ND' };
 
 // ---------------------------------------------------------------- danger alerts (pop-up art + sound + buzz)
 // Animated emoji: Google Noto Animated Emoji (CC BY 4.0), played with lottie-web (MIT).
@@ -394,51 +435,101 @@ function renderIdentify() {
     <button class="btn secondary" id="pickPhoto">🖼️ Choose from photos</button>
     <button class="btn ghost" id="noPhoto">📋 Identify with the checklist only</button>
     ${noModel ? `<div class="notice warn">Photo recognition isn't installed yet. Photos still go in your field log, and the checklist will narrow things down.</div>` : ''}
-    <div class="notice">Tip: photograph the top, the underside and the base of the stem. For gilled mushrooms, dig gently around the base — deadly Amanitas hide a cup there.</div>
+    <div class="notice">Tip: you can use up to 4 photos in one scan — the top, the underside and the base of the stem work best. When choosing from photos, select several at once. For gilled mushrooms, dig gently around the base — deadly Amanitas hide a cup there.</div>
     <p class="never-eat">MYcete is a field helper, not an expert. Never eat anything based on this app.</p>`;
-  $('#takePhoto').onclick = () => { Sound.unlock(); $('#cameraInput').click(); };
-  $('#pickPhoto').onclick = () => { Sound.unlock(); $('#galleryInput').click(); };
+  $('#takePhoto').onclick = () => pickPhotos('camera', 'new');
+  $('#pickPhoto').onclick = () => pickPhotos('gallery', 'new');
   $('#noPhoto').onclick = () => { startIdentification(null); location.hash = '#/checklist'; };
 }
 
-function startIdentification(blob) {
-  if (S.current?.photoUrl) URL.revokeObjectURL(S.current.photoUrl);
-  S.current = { photoBlob: blob, photoUrl: blob ? URL.createObjectURL(blob) : null, probs: null, filters: {},
-                when: Date.now(), coords: null, status: blob ? 'pending' : 'none', shown: 5 };
-  if (blob && navigator.geolocation) {
+const MAX_PHOTOS = 4;
+function startIdentification(blobs) {
+  if (S.current) for (const ph of S.current.photos) URL.revokeObjectURL(ph.url);
+  S.current = { photos: [], probs: null, filters: {}, sel: 0, alertedIds: new Set(),
+                when: Date.now(), coords: null, status: blobs?.length ? 'pending' : 'none', shown: 5, busy: 0 };
+  if (blobs?.length && navigator.geolocation) {
     navigator.geolocation.getCurrentPosition(
       (p) => { if (S.current) S.current.coords = { lat: p.coords.latitude, lon: p.coords.longitude, acc: Math.round(p.coords.accuracy) }; },
       () => {}, { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 });
   }
 }
 
-async function onPhotoChosen(file) {
-  if (!file) return;
-  const blob = await shrinkPhoto(file, 1600, 0.85).catch(() => file);
-  startIdentification(blob);
-  location.hash = '#/results';
+// Which button opened the photo picker: a brand-new scan, or another angle for the scan on screen.
+let pickMode = 'new';
+function pickPhotos(source, mode) { Sound.unlock(); pickMode = mode; $(source === 'camera' ? '#cameraInput' : '#galleryInput').click(); }
+
+async function onPhotosChosen(files) {
+  files = [...files].filter(Boolean);
+  if (!files.length) return;
+  const adding = pickMode === 'add' && S.current && S.current.photos.length && /#\/results/.test(location.hash);
+  if (!adding) { startIdentification(files); location.hash = '#/results'; }
   const cur = S.current;
-  if (S.model.status === 'absent') { cur.status = 'nomodel'; return refreshIfCurrent(cur); }
-  try {
-    cur.probs = await classify(blob);
-    cur.status = 'done';
-  } catch (e) {
-    console.error(e); cur.status = 'error';
+  const room = MAX_PHOTOS - cur.photos.length;
+  if (files.length > room) toast(room ? `Using the first ${room} — a scan holds up to ${MAX_PHOTOS} photos` : `A scan holds up to ${MAX_PHOTOS} photos`);
+  files = files.slice(0, Math.max(0, room));
+  if (!files.length) return;
+  const fresh = [];
+  for (const file of files) {
+    const blob = await shrinkPhoto(file, 1600, 0.85).catch(() => file);
+    const ph = { blob, url: URL.createObjectURL(blob), probs: null };
+    cur.photos.push(ph); fresh.push(ph);
   }
-  refreshIfCurrent(cur);
+  cur.sel = cur.photos.length - 1;
+  if (S.model.status === 'absent') { cur.status = 'nomodel'; return refreshIfCurrent(cur); }
+  cur.busy += fresh.length; refreshIfCurrent(cur);
+  for (const ph of fresh) {
+    try { ph.probs = await classify(ph.blob); }
+    catch (e) { console.error(e); ph.failed = true; }
+    cur.busy--;
+    combine(cur);
+    refreshIfCurrent(cur);
+  }
 }
+
+function removePhoto(cur, i) {
+  const [ph] = cur.photos.splice(i, 1);
+  if (ph) URL.revokeObjectURL(ph.url);
+  if (!cur.photos.length) { S.current = null; location.hash = '#/identify'; return; }
+  cur.sel = Math.min(cur.sel, cur.photos.length - 1);
+  combine(cur); cur.shown = 5;
+  router.keepScroll = true; renderResults();
+}
+
+// Blend the guesses from every angle. Half is a geometric mean, which rewards a species that looks right
+// in all the photos; half is a plain average, so one blurry or odd photo can't sink the right answer.
+function combine(cur) {
+  const done = cur.photos.filter((ph) => ph.probs);
+  if (!done.length) {
+    cur.probs = null;
+    cur.status = cur.busy ? 'pending' : cur.photos.some((ph) => ph.failed) ? 'error' : cur.photos.length ? 'pending' : 'none';
+    return;
+  }
+  cur.status = 'done';
+  if (done.length === 1) { cur.probs = done[0].probs; return; }
+  const k = done.length, geo = new Map(); let gsum = 0;
+  for (const [id] of done[0].probs) {
+    let l = 0; for (const ph of done) l += Math.log(Math.max(ph.probs.get(id), 1e-7));
+    const g = Math.exp(l / k); geo.set(id, g); gsum += g;
+  }
+  const out = new Map();
+  for (const [id, g] of geo) {
+    let a = 0; for (const ph of done) a += ph.probs.get(id);
+    out.set(id, 0.5 * (g / gsum) + 0.5 * (a / k));
+  }
+  cur.probs = out;
+}
+
 function refreshIfCurrent(cur) { if (cur === S.current && /#\/(results|checklist)/.test(location.hash)) { router.keepScroll = true; renderResults(); } }
 
 // ---------------------------------------------------------------- views: results + checklist
 function renderResults() {
   const cur = S.current;
   if (!cur) { location.replace('#/identify'); return; }
-  const checklistOnly = !cur.photoBlob;
   let html = '';
-  if (cur.photoUrl) html += `<img class="photo-preview" src="${cur.photoUrl}" alt="Your photo">`;
+  if (cur.photos.length) html += photosHtml(cur);
   if (cur.status === 'pending') {
     html += `<div class="spinner"></div><p class="muted" style="text-align:center">Looking closely…${S.model.status === 'loading' ? '<br><span class="small">(first time takes a few seconds)</span>' : ''}</p>`;
-    view().innerHTML = html; return;
+    view().innerHTML = html; wirePhotos(cur); return;
   }
   if (cur.status === 'error') html += `<div class="notice warn">Photo recognition hit a problem on this phone. You can still narrow it down with the checklist below.</div>`;
   if (cur.status === 'nomodel') html += `<div class="notice warn">Photo recognition isn't installed yet — answer the questions below to narrow it down.</div>`;
@@ -463,14 +554,26 @@ function renderResults() {
   }
 
   const danger = top.filter((x) => DANGER.has(x.s.saf));
-  if (hasPhotoGuess && !cur.alerted && danger.length) {
-    cur.alerted = true;
-    const deadlyOnes = danger.filter((x) => x.s.saf === 'deadly').map((x) => x.s);
-    setTimeout(() => showDangerAlert(deadlyOnes.length ? 'deadly' : 'poisonous', deadlyOnes.length ? deadlyOnes : danger.map((x) => x.s)), 350);
+  // Extra safety net with several photos: if any single photo's best guess is deadly, warn about it even
+  // when the blended list has pushed it down.
+  const extra = [];
+  if (hasPhotoGuess && cur.photos.length > 1) for (const ph of cur.photos) {
+    if (!ph.probs) continue;
+    let best = null, bp = -1; for (const [id, p] of ph.probs) if (p > bp) { bp = p; best = id; }
+    const s = S.byId.get(best);
+    if (s && s.saf === 'deadly' && !danger.some((x) => x.s === s) && !extra.includes(s)) extra.push(s);
   }
-  if (danger.length) {
-    const worst = danger.some((x) => x.s.saf === 'deadly') ? 'deadly' : 'poisonous';
-    html += `<div class="notice danger"><strong>⚠ ${worst === 'deadly' ? 'Deadly' : 'Poisonous'} species among these matches.</strong> Don't touch your mouth after handling, and never eat it.</div>`;
+  const alertList = [...danger.map((x) => x.s), ...extra];
+  const unseen = alertList.filter((s) => !cur.alertedIds.has(s.id));
+  if (hasPhotoGuess && !cur.busy && unseen.length) {
+    alertList.forEach((s) => cur.alertedIds.add(s.id));
+    const deadlyOnes = alertList.filter((s) => s.saf === 'deadly');
+    setTimeout(() => showDangerAlert(deadlyOnes.length ? 'deadly' : 'poisonous', deadlyOnes.length ? deadlyOnes : alertList), 350);
+  }
+  if (danger.length || extra.length) {
+    const worst = danger.some((x) => x.s.saf === 'deadly') || extra.length ? 'deadly' : 'poisonous';
+    html += `<div class="notice danger"><strong>⚠ ${worst === 'deadly' ? 'Deadly' : 'Poisonous'} species among these matches.</strong> Don't touch your mouth after handling, and never eat it.`
+      + (extra.length ? `<br><span class="small">One of your photos looked most like <strong>${extra.map((s) => esc(displayName(s))).join(', ')}</strong> (deadly).</span>` : '') + `</div>`;
   }
 
   let list = top.map((x, i) => candidateCard(x, i + 1, hasPhotoGuess)).join('');
@@ -478,10 +581,12 @@ function renderResults() {
   if (!ranked.length) list += `<div class="empty">Nothing matches every answer. Tap a highlighted answer again to undo it.</div>`;
   // With a photo guess, show the guesses first; in checklist-only mode, the questions come first.
   html += hasPhotoGuess ? list + checklistHtml(cur) : checklistHtml(cur) + `<h3>Most likely matches</h3>` + list;
-  html += `<div style="margin-top:22px">${cur.photoBlob ? `<button class="btn primary" id="saveFind">📓 Save to field log</button>` : ''}
+  html += `<div style="margin-top:22px">${cur.photos.length ? `<button class="btn primary" id="saveFind">📓 Save to field log</button>` : ''}
            <button class="btn secondary" id="again">📷 Identify something else</button></div>
            <p class="never-eat">Never eat anything based on this app. Confirm with an expert in person.</p>`;
   view().innerHTML = html;
+  wirePhotos(cur);
+  RefPhotos.fill(view());
 
   $('#more') && ($('#more').onclick = () => { cur.shown += 10; router.keepScroll = true; renderResults(); });
   $('#again').onclick = () => { location.hash = '#/identify'; };
@@ -494,10 +599,35 @@ function renderResults() {
   });
 }
 
+function photosHtml(cur) {
+  const sel = cur.photos[cur.sel] || cur.photos[0];
+  const n = cur.photos.length;
+  let h = `<img class="photo-preview" src="${sel.url}" alt="Your photo">`;
+  h += `<div class="shots">` + cur.photos.map((ph, i) => `<div class="shot${i === cur.sel ? ' on' : ''}" data-i="${i}">
+      <img src="${ph.url}" alt="Photo ${i + 1}">${!ph.probs && !ph.failed && cur.busy ? '<span class="shot-busy"></span>' : ''}
+      <button class="shot-x" data-x="${i}" aria-label="Remove photo ${i + 1}">×</button></div>`).join('');
+  if (n < MAX_PHOTOS) h += `<button class="shot add" id="addCam" aria-label="Take another photo">📷<span>Add</span></button>
+      <button class="shot add" id="addPick" aria-label="Add from photos">🖼️<span>Add</span></button>`;
+  h += `</div>`;
+  if (cur.busy) h += `<p class="small muted shots-note">Looking at photo ${n - cur.busy + 1} of ${n}…${S.model.status === 'loading' ? ' (first time takes a few seconds)' : ''}</p>`;
+  else if (n === 1 && cur.probs) h += `<p class="small muted shots-note">Add another angle — the underside and the base of the stem — for a better match.</p>`;
+  else if (n > 1 && cur.probs) h += `<p class="small muted shots-note">Results combine all ${n} photos.</p>`;
+  return h;
+}
+function wirePhotos(cur) {
+  view().querySelectorAll('.shot[data-i]').forEach((el) => el.onclick = (e) => {
+    if (e.target.closest('.shot-x')) return;
+    cur.sel = Number(el.dataset.i); router.keepScroll = true; renderResults();
+  });
+  view().querySelectorAll('.shot-x').forEach((b) => b.onclick = (e) => { e.stopPropagation(); removePhoto(cur, Number(b.dataset.x)); });
+  $('#addCam') && ($('#addCam').onclick = () => pickPhotos('camera', 'add'));
+  $('#addPick') && ($('#addPick').onclick = () => pickPhotos('gallery', 'add'));
+}
+
 function candidateCard(x, n, hasPhotoGuess) {
   const s = x.s;
   return `<a class="cand" href="#/species/${s.id}">
-    <div class="rank">${n}</div>
+    <div class="rank">${n}</div>${refThumb(s.id, 'ref-thumb cand-thumb')}
     <div class="body">
       <div class="name">${esc(displayName(s))}</div>
       ${s.c ? `<div class="sci">${esc(s.s)}</div>` : ''}
@@ -525,7 +655,7 @@ function checklistHtml(cur) {
 async function saveFind(cur, ranked) {
   const find = {
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
-    when: cur.when, coords: cur.coords, photo: cur.photoBlob,
+    when: cur.when, coords: cur.coords, photos: cur.photos.map((ph) => ph.blob),
     guesses: ranked.slice(0, 5).map((x) => ({ id: x.s.id, p: Math.round(x.p * 1000) / 1000 })),
     usedPhotoModel: !!cur.probs, filters: { ...cur.filters }, chosen: null, notes: '',
   };
@@ -547,7 +677,12 @@ function renderSpecies(id) {
     ['Oregon sightings', `${s.n.toLocaleString()} verified on iNaturalist`],
   ].filter((r) => r && r[1]);
   const gdesc = !s.d && S.genusDesc[s.gen];
+  const cr = RefPhotos.credit(s.id);
   view().innerHTML = `
+    ${cr ? `<figure class="ref-hero"><span class="ref-hero-img"><img data-ref="${s.id}" alt="${esc(displayName(s))}"></span>
+      <figcaption>Photo © ${esc(cr.who)} · ${esc(LIC_LABEL[cr.lic] || cr.lic)} · via iNaturalist</figcaption></figure>`
+      : RefPhotos.index?.packs.length ? `<figure class="ref-hero"><span class="ref-hero-img ref-missing"><span class="ref-missing-icon"></span>
+      <span class="ref-missing-t">No reference photo</span><span class="ref-missing-s">We couldn't find an openly licensed photo of this species that we're allowed to include.</span></span></figure>` : ''}
     <div class="sp-head">
       <div class="common">${esc(displayName(s))}</div>
       ${s.c ? `<div class="sci">${esc(s.s)}</div>` : ''}
@@ -563,6 +698,7 @@ function renderSpecies(id) {
     ${s.draft ? `<div class="notice">Feature details for this species were drafted from general knowledge and haven't been checked against a reference yet.</div>` : ''}
     <p class="small"><a href="https://www.inaturalist.org/taxa/${s.id}" target="_blank" rel="noopener">See photos on iNaturalist ↗</a> <span class="muted">(needs signal)</span></p>
     <p class="never-eat">Never eat anything based on this app.</p>`;
+  RefPhotos.fill(view());
 }
 
 // ---------------------------------------------------------------- views: browse
@@ -580,8 +716,9 @@ function renderBrowse() {
       (!q || s.s.toLowerCase().includes(q) || (s.c || '').toLowerCase().includes(q) || (s.fam || '').toLowerCase().includes(q)));
     const shown = rows.slice(0, browseState.shown);
     $('#list').innerHTML = (rows.length ? `<p class="small muted">${rows.length.toLocaleString()} species, most commonly seen first</p>` : `<div class="empty">No species match “${esc(q)}”.</div>`) +
-      shown.map((s) => `<a class="list-item" href="#/species/${s.id}"><div class="body"><div class="t">${esc(displayName(s))}</div>${s.c ? `<div class="s">${esc(s.s)}</div>` : ''}</div>${badge(s.saf)}</a>`).join('') +
+      shown.map((s) => `<a class="list-item" href="#/species/${s.id}">${refThumb(s.id)}<div class="body"><div class="t">${esc(displayName(s))}</div>${s.c ? `<div class="s">${esc(s.s)}</div>` : ''}</div>${badge(s.saf)}</a>`).join('') +
       (rows.length > shown.length ? `<button class="btn ghost small" id="bmore" style="margin-top:12px">Show more</button>` : '');
+    RefPhotos.fill($('#list'));
     $('#bmore') && ($('#bmore').onclick = () => { browseState.shown += 100; draw(); });
   };
   $('#q').oninput = (e) => { browseState.q = e.target.value; browseState.shown = 60; draw(); };
@@ -591,10 +728,13 @@ function renderBrowse() {
 
 // ---------------------------------------------------------------- views: field log
 const thumbUrls = new Map();
-function photoUrl(find) {
-  if (!find.photo) return null;
-  if (!thumbUrls.has(find.id)) thumbUrls.set(find.id, URL.createObjectURL(find.photo));
-  return thumbUrls.get(find.id);
+function findPhotos(f) { return f.photos?.length ? f.photos : f.photo ? [f.photo] : []; }   // older finds kept a single photo
+function photoUrl(find, i = 0) {
+  const blob = findPhotos(find)[i];
+  if (!blob) return null;
+  const key = `${find.id}#${i}`;
+  if (!thumbUrls.has(key)) thumbUrls.set(key, URL.createObjectURL(blob));
+  return thumbUrls.get(key);
 }
 function findTitle(f) {
   const id = f.chosen || f.guesses?.[0]?.id; const s = id && S.byId.get(id);
@@ -606,7 +746,7 @@ async function renderLog() {
   view().innerHTML = `
     <h2>Field log</h2>
     ${finds.length ? finds.map((f) => `<a class="find" href="#/log/${f.id}">
-        ${f.photo ? `<img src="${photoUrl(f)}" alt="">` : `<div class="noimg"></div>`}
+        ${findPhotos(f).length ? `<div class="thumbwrap"><img src="${photoUrl(f)}" alt="">${findPhotos(f).length > 1 ? `<span class="count">${findPhotos(f).length}</span>` : ''}</div>` : `<div class="noimg"></div>`}
         <div class="body"><div class="t">${esc(findTitle(f))}</div>
         <div class="small muted">${esc(fmtDate(f.when))}${f.coords ? ' · 📍' : ''}${f.by ? ` · from ${esc(f.by)}` : ''}</div></div>
         <div class="chev">›</div></a>`).join('')
@@ -628,7 +768,8 @@ async function renderFind(id) {
   const chosen = f.chosen && S.byId.get(f.chosen);
   if (chosen && !options.includes(chosen)) options.unshift(chosen);
   view().innerHTML = `
-    ${f.photo ? `<img class="photo-preview" src="${photoUrl(f)}" alt="">` : ''}
+    ${findPhotos(f).length ? `<img class="photo-preview" id="findBig" src="${photoUrl(f)}" alt="">` : ''}
+    ${findPhotos(f).length > 1 ? `<div class="shots">${findPhotos(f).map((_, i) => `<div class="shot${i ? '' : ' on'}" data-i="${i}"><img src="${photoUrl(f, i)}" alt="Photo ${i + 1}"></div>`).join('')}</div>` : ''}
     <h2 style="margin-top:14px">${esc(findTitle(f))}</h2>
     <p class="muted small">${esc(fmtDate(f.when))}${f.by ? ` · shared by ${esc(f.by)}` : ''}</p>
     ${f.coords ? `<p class="small">📍 ${f.coords.lat.toFixed(5)}, ${f.coords.lon.toFixed(5)} (±${f.coords.acc} m) · <a href="https://www.google.com/maps/search/?api=1&query=${f.coords.lat},${f.coords.lon}" target="_blank" rel="noopener">Open in maps</a></p>` : `<p class="small muted">No location saved.</p>`}
@@ -641,11 +782,16 @@ async function renderFind(id) {
     <h3>Notes</h3>
     <textarea id="notes" placeholder="Smell, texture, what it was growing on, who found it…">${esc(f.notes || '')}</textarea>
     <div style="margin-top:22px"><button class="btn danger small" id="del">Delete this find</button></div>`;
+  RefPhotos.fill(view());
+  view().querySelectorAll('.shot[data-i]').forEach((el) => el.onclick = () => {
+    $('#findBig').src = photoUrl(f, Number(el.dataset.i));
+    view().querySelectorAll('.shot').forEach((s) => s.classList.toggle('on', s === el));
+  });
   $('#chosen').onchange = async (e) => { f.chosen = e.target.value ? Number(e.target.value) : null; await DB.put(f); toast('Saved'); router.keepScroll = true; renderFind(id); };
   let t; $('#notes').oninput = (e) => { clearTimeout(t); t = setTimeout(async () => { f.notes = e.target.value; await DB.put(f); }, 500); };
   $('#del').onclick = async () => {
     if (!confirm('Delete this find? This can’t be undone.')) return;
-    await DB.del(id); thumbUrls.delete(id); toast('Find deleted'); location.hash = '#/log';
+    await DB.del(id); for (const k of [...thumbUrls.keys()]) if (k.startsWith(id + '#')) thumbUrls.delete(k); toast('Find deleted'); location.hash = '#/log';
   };
 }
 
@@ -657,8 +803,12 @@ async function exportLog() {
   let name = localStorage.getItem('mycete-name');
   if (!name) { name = (prompt('Your first name (so the other phone knows who found what):') || '').trim().slice(0, 30); if (name) localStorage.setItem('mycete-name', name); }
   const out = [];
-  for (const f of finds) out.push({ ...f, photo: f.photo ? await blobToDataUrl(f.photo) : null, by: f.by || name || null });
-  const blob = new Blob([JSON.stringify({ app: 'MYcete', version: 1, exported: Date.now(), finds: out })], { type: 'application/json' });
+  for (const f of finds) {
+    const photos = []; for (const b of findPhotos(f)) photos.push(await blobToDataUrl(b));
+    const { photo, ...rest } = f;
+    out.push({ ...rest, photos, by: f.by || name || null });
+  }
+  const blob = new Blob([JSON.stringify({ app: 'MYcete', version: 2, exported: Date.now(), finds: out })], { type: 'application/json' });
   const fname = `MYcete log ${new Date().toISOString().slice(0, 10)}.json`;
   const file = new File([blob], fname, { type: 'application/json' });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -676,7 +826,10 @@ async function importLog(file) {
     let added = 0;
     for (const f of data.finds) {
       if (!f.id || have.has(f.id)) continue;
-      await DB.put({ ...f, photo: f.photo ? await dataUrlToBlob(f.photo) : null }); added++;
+      const urls = f.photos?.length ? f.photos : f.photo ? [f.photo] : [];
+      const photos = []; for (const u of urls) photos.push(await dataUrlToBlob(u));
+      const { photo, ...rest } = f;
+      await DB.put({ ...rest, photos }); added++;
     }
     toast(added ? `Imported ${added} find${added === 1 ? '' : 's'}` : 'Nothing new to import');
     if (location.hash === '#/log') renderLog(); else location.hash = '#/log';
@@ -718,7 +871,7 @@ async function renderAbout() {
     <h3>Install on your home screen</h3>
     <p class="small"><strong>iPhone:</strong> open MYcete in Safari → Share button → <em>Add to Home Screen</em>.<br><strong>Android:</strong> open in Chrome → ⋮ menu → <em>Add to Home screen</em> or <em>Install app</em>.</p>
     <h3>Credits</h3>
-    <p class="small muted">Species records and training photos from iNaturalist contributors (openly licensed photos only). Descriptions from Wikipedia, CC BY-SA. Orbitron font under the SIL Open Font License. Animated emoji: Google Noto Animated Emoji, CC BY 4.0. Animation player: lottie-web (MIT). Intro footage from Pexels (Pexels License). Built with Claude for private use.</p>`;
+    <p class="small muted">Species records, training photos and reference photos from iNaturalist contributors (openly licensed photos only; each species page credits its photographer). Descriptions from Wikipedia, CC BY-SA. Orbitron, IM Fell English, Press Start 2P and VT323 fonts under the SIL Open Font License. Animated emoji: Google Noto Animated Emoji, CC BY 4.0. Animation player: lottie-web (MIT). Intro footage from Pexels (Pexels License). Built with Claude for private use.</p>`;
   view().querySelectorAll('.skin').forEach((b) => b.onclick = () => { setSkin(b.dataset.skin); router.keepScroll = true; renderAbout(); });
   view().querySelectorAll('[data-intro]').forEach((b) => b.onclick = () => { Intro.setMode(b.dataset.intro); router.keepScroll = true; renderAbout(); });
   $('#pvIntro').onclick = () => Intro.play(true);
@@ -729,8 +882,8 @@ async function renderAbout() {
 }
 
 // ---------------------------------------------------------------- themes
-const SKINS = [['forest', 'Forest'], ['woods', 'Deep Woods'], ['aero', 'Frutiger Aero'], ['y2k', 'Y2K']];
-const SKIN_BAR = { forest: '#1c3828', woods: '#111613', aero: '#1aa7ec', y2k: '#dfe4ee' };
+const SKINS = [['forest', 'Forest'], ['woods', 'Deep Woods'], ['aero', 'Frutiger Aero'], ['y2k', 'Y2K'], ['journal', 'Field Journal'], ['glow', 'Bioluminescent'], ['pixel', 'Retro Pixel'], ['autumn', 'Autumn Harvest'], ['coast', 'Coastal Fog'], ['chrome', 'Y2K Chrome'], ['cassette', 'Cassette Futurism'], ['myco', 'Mycelium']];
+const SKIN_BAR = { forest: '#1c3828', woods: '#111613', aero: '#1aa7ec', y2k: '#dfe4ee', journal: '#3b2a1b', glow: '#050b10', pixel: '#14152b', autumn: '#8a3414', coast: '#56707b', chrome: '#c3c7d4', cassette: '#1e1a16', myco: '#0d0906' };
 function currentSkin() { return document.documentElement.dataset.skin || 'forest'; }
 function setSkin(k) {
   if (k === 'forest') delete document.documentElement.dataset.skin; else document.documentElement.dataset.skin = k;
@@ -752,8 +905,8 @@ async function shrinkPhoto(file, maxSide, quality) {
 // ---------------------------------------------------------------- boot
 async function boot() {
   $('#backBtn').onclick = () => (history.length > 1 ? history.back() : (location.hash = '#/identify'));
-  $('#cameraInput').onchange = (e) => { onPhotoChosen(e.target.files[0]); e.target.value = ''; };
-  $('#galleryInput').onchange = (e) => { onPhotoChosen(e.target.files[0]); e.target.value = ''; };
+  $('#cameraInput').onchange = (e) => { onPhotosChosen(e.target.files); e.target.value = ''; };
+  $('#galleryInput').onchange = (e) => { onPhotosChosen(e.target.files); e.target.value = ''; };
   $('#importInput').onchange = (e) => { if (e.target.files[0]) importLog(e.target.files[0]); e.target.value = ''; };
   const showNet = () => { $('#offlineDot').hidden = navigator.onLine; };
   addEventListener('online', showNet); addEventListener('offline', showNet); showNet();
@@ -765,10 +918,11 @@ async function boot() {
   S.species = data.species.sort((a, b) => b.n - a.n);
   S.genusDesc = data.genus_desc;
   for (const s of S.species) S.byId.set(s.id, s);
-  await checkModel();
+  await Promise.all([checkModel(), RefPhotos.load()]);
   addEventListener('hashchange', router);
   router();
   setTimeout(() => Emoji.load().catch(() => {}), 4000);
+  setTimeout(() => { if (navigator.onLine) RefPhotos.prefetchAll(); }, 9000);
   if (S.model.status === 'available') setTimeout(() => ensureSession().catch(() => { S.model.status = 'error'; }), 1500);   // warm up in the background
 
   if ('serviceWorker' in navigator) {
